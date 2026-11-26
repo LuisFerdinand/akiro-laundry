@@ -124,9 +124,9 @@ export function CashRegisterAdmin({ initialState, revenue, initialCategories }: 
   // ─── Revenue cards ────────────────────────────────────────────────────────
 
   const revenueCards = [
-    { label: "Today",        value: revenue.todayRevenue,  icon: Clock,     color: "#1a7fba", bg: "linear-gradient(135deg,#edf7fd,#c8e9f8)", border: "#b6def5" },
-    { label: "This Week",    value: revenue.weekRevenue,   icon: BarChart3, color: "#7c3aed", bg: "linear-gradient(135deg,#f5f3ff,#ede9fe)", border: "#c4b5fd" },
-    { label: "This Month",   value: revenue.monthRevenue,  icon: TrendingUp,color: "#16a34a", bg: "linear-gradient(135deg,#f0fdf4,#dcfce7)", border: "#86efac" },
+    { label: "Money In · Today",   value: revenue.todayRevenue,  icon: Clock,     color: "#1a7fba", bg: "linear-gradient(135deg,#edf7fd,#c8e9f8)", border: "#b6def5" },
+    { label: "Money In · 7 Days",  value: revenue.weekRevenue,   icon: BarChart3, color: "#7c3aed", bg: "linear-gradient(135deg,#f5f3ff,#ede9fe)", border: "#c4b5fd" },
+    { label: "Money In · Month",   value: revenue.monthRevenue,  icon: TrendingUp,color: "#16a34a", bg: "linear-gradient(135deg,#f0fdf4,#dcfce7)", border: "#86efac" },
     { label: "Unpaid Orders",value: revenue.totalUnpaid,   icon: CreditCard,color: "#d97706", bg: "linear-gradient(135deg,#fffbeb,#fef3c7)", border: "#fcd34d", isCount: true },
   ];
 

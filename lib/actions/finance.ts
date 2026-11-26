@@ -13,6 +13,7 @@ import {
   type RevenueMethod, type RevenueSummary,
 } from "@/lib/utils/revenue";
 import { fetchRevenueRows } from "@/lib/db/queries/revenue.queries";
+import { netChangeOut, orderKey } from "@/lib/utils/cash-netting";
 
 // ─── Category-key model ───────────────────────────────────────────────────────
 // Every ledger transaction resolves to a stable string key. Keys are used by the
@@ -142,61 +143,8 @@ async function fetchTransactions(fromISO: string, toISO: string): Promise<RawTx[
 // A cash sale books two rows: `payment_in` for the full amount tendered and
 // `change_out` for the change returned. The drawer/cash-register menu shows both
 // (the real cash movement), but the finance books should only ever see the
-// revenue. This collapses each pair: the `change_out` row is dropped and its
-// amount is subtracted from the sibling `payment_in` that precedes it, both
-// from the amount and from the running balance.
-//
-// An order paid in instalments (DP, then the balance) has several `payment_in`
-// rows but only the one that overpaid has a `change_out`. Each `change_out` is
-// written right after the `payment_in` it belongs to, so it is paired with the
-// closest preceding `payment_in` of the same order — NOT every payment of that
-// order. (Matching by orderId alone subtracted the final payment's change from
-// the DP row as well, making part of the DP vanish from the books.)
-//
-// Legacy rows still work: an order with a lone `payment_in` (already equal to the
-// revenue, no `change_out`) is left untouched. A `change_out` whose `payment_in`
-// falls outside the fetched period stays as a real "Change Given" outflow.
-//
-// Deleting an order detaches its ledger rows (orderId → null), so rows are paired
-// by order id when present and otherwise by the order number in the description.
-function orderKey(t: RawTx): string | null {
-  if (t.orderId != null) return `id:${t.orderId}`;
-  const no = t.description.match(/for order (\S+)/)?.[1];
-  return no ? `no:${no}` : null;
-}
-
-function netChangeOut(txs: RawTx[]): RawTx[] {
-  const lastPaymentByOrder = new Map<string, number>(); // order key → payment_in tx id
-  const changeByPayment    = new Map<number, number>(); // payment_in tx id → change
-  const absorbed           = new Set<number>();         // change_out tx ids netted away
-
-  for (const t of txs) {
-    const key = orderKey(t);
-    if (key == null) continue;
-    if (t.type === "payment_in") {
-      lastPaymentByOrder.set(key, t.id);
-    } else if (t.type === "change_out") {
-      const payId = lastPaymentByOrder.get(key);
-      if (payId == null) continue;
-      changeByPayment.set(payId, (changeByPayment.get(payId) ?? 0) + parseFloat(t.amount));
-      absorbed.add(t.id);
-    }
-  }
-  if (absorbed.size === 0) return txs;
-
-  return txs
-    .filter((t) => !absorbed.has(t.id))
-    .map((t) => {
-      const chg = t.type === "payment_in" ? changeByPayment.get(t.id) : undefined;
-      if (!chg) return t;
-      return {
-        ...t,
-        amount:       (parseFloat(t.amount) - chg).toFixed(2),
-        balanceAfter: (parseFloat(t.balanceAfter) - chg).toFixed(2),
-        changeNetted: chg,
-      };
-    });
-}
+// revenue — netChangeOut() (lib/utils/cash-netting.ts, shared with the dashboard's
+// "money in") collapses each pair.
 
 // ─── Payment type (full / DP / balance) ───────────────────────────────────────
 // A payment that completes an order which already had an earlier payment (a DP,

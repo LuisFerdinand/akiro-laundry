@@ -9,7 +9,7 @@ import {
   servicePricing,
   cashRegister,
 } from "@/lib/db/schema";
-import { eq, desc, gte, inArray, or } from "drizzle-orm";
+import { desc, gte, inArray, sql } from "drizzle-orm";
 import {
   startOfDayBiz,
   endOfDayBiz,
@@ -19,13 +19,29 @@ import {
   hourBiz,
   formatBiz,
 } from "@/lib/utils/business-time";
-import { outstandingAmount, revenueEvent, sumRevenue } from "@/lib/utils/revenue";
+import {
+  collectedAmount, moneyInByMethod, outstandingAmount, revenueFigures, sumMoneyIn,
+  type RevenueFigures, type RevenueMethod,
+} from "@/lib/utils/revenue";
+import { fetchMoneyIn, fetchRevenueRows } from "@/lib/db/queries/revenue.queries";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export interface DailyRevenuePoint  { date: string;  revenue: number; orders: number }
-export interface WeeklyRevenuePoint { week: string;  revenue: number; orders: number }
-export interface MonthlyRevenuePoint { month: string; revenue: number; orders: number }
+// Every bucket carries all three figures (see lib/utils/revenue.ts): money in,
+// order value and the order count. The dashboard picks which one to draw.
+export interface DailyRevenuePoint   extends RevenueFigures { date:  string }
+export interface WeeklyRevenuePoint  extends RevenueFigures { week:  string }
+export interface MonthlyRevenuePoint extends RevenueFigures { month: string }
+
+/** Totals for the four windows the stat cards use. */
+export interface PeriodTotals {
+  today:     number;
+  thisWeek:  number;
+  thisMonth: number;
+  lastMonth: number;
+}
+
+export interface MethodTotal { method: RevenueMethod; amount: number; count: number }
 
 export interface BusyHourPoint { hour: number; avgOrders: number; totalOrders: number }
 
@@ -41,17 +57,22 @@ export interface PaymentBreakdown {
   unpaid:      number;
   /** Subset of `unpaid` that has a partial (DP) payment on file. */
   partial:     number;
-  paidRevenue: number;
+  /** Money received in the period, DPs included (same figure as "Money in"). */
+  received:    number;
   /** Outstanding balance still owed across unpaid + partial orders. */
   unpaidValue: number;
 }
 
 export interface FullDashboardStats {
+  /** Revenue read both ways — see RevenueBasis in lib/utils/revenue.ts. */
   revenue: {
-    today:     number;
-    thisWeek:  number;
-    thisMonth: number;
-    lastMonth: number;
+    moneyIn:    PeriodTotals;
+    orderValue: PeriodTotals;
+  };
+  /** Money in split by payment method, for reconciling with Daily Cash. */
+  moneyInByMethod: {
+    today:     MethodTotal[];
+    thisMonth: MethodTotal[];
   };
   orderCounts: {
     today:     number;
@@ -59,6 +80,7 @@ export interface FullDashboardStats {
     thisMonth: number;
     lastMonth: number;
   };
+  /** Every order ever placed, by status. */
   statusBreakdown: {
     pending:    number;
     processing: number;
@@ -75,12 +97,14 @@ export interface FullDashboardStats {
   weeklyRevenue:  WeeklyRevenuePoint[];
   monthlyRevenue: MonthlyRevenuePoint[];
   busyHoursByPeriod: BusyHoursByPeriod;
+  /** By money received over the last 6 months (DPs included). */
   topCustomers: {
     id:          number;
     name:        string;
     totalSpent:  number;
     totalOrders: number;
   }[];
+  /** By lines ordered over the last 6 months; `totalRevenue` is their order value. */
   topServices: {
     id:           number;
     name:         string;
@@ -90,6 +114,7 @@ export interface FullDashboardStats {
   }[];
   cashBalance:          number;
   newCustomersThisMonth: number;
+  /** Order value ÷ orders placed this month. */
   avgOrderValue:        number;
   recentOrders: {
     id:            number;
@@ -122,7 +147,7 @@ function fmtWeek(d: Date) {
 
 export type TrendGranularity = "daily" | "weekly" | "monthly";
 
-export interface TrendSeriesPoint { label: string; revenue: number; orders: number }
+export interface TrendSeriesPoint extends RevenueFigures { label: string }
 
 /** Bucket caps so the trend line stays legible whatever range is picked. */
 const TREND_CAPS: Record<TrendGranularity, number> = { daily: 31, weekly: 26, monthly: 24 };
@@ -186,27 +211,13 @@ export async function getRevenueTrendSeries(
 
   if (buckets.length === 0) return [];
 
+  // Orders placed or paid in the window feed both readings; the money-in events
+  // reuse the same rows, so this is two small queries rather than three.
   const windowStart = buckets[0].start;
-  const rows = await db
-    .select({
-      totalPrice:    orders.totalPrice,
-      paymentStatus: orders.paymentStatus,
-      amountPaid:    orders.amountPaid,
-      paidAt:        orders.paidAt,
-      createdAt:     orders.createdAt,
-    })
-    .from(orders)
-    .where(or(gte(orders.createdAt, windowStart), gte(orders.paidAt, windowStart)));
+  const rows   = await fetchRevenueRows(windowStart, to);
+  const events = await fetchMoneyIn(windowStart, to, rows);
 
-  return buckets.map((b) => {
-    let orderCount = 0;
-    for (const o of rows) {
-      const created = new Date(o.createdAt);
-      if (created >= b.start && created <= b.end) orderCount++;
-    }
-    // Fully paid → full price on paid date; partial (DP) → amount received.
-    return { label: b.label, revenue: sumRevenue(rows, b.start, b.end), orders: orderCount };
-  });
+  return buckets.map((b) => ({ label: b.label, ...revenueFigures(events, rows, b.start, b.end) }));
 }
 
 // ─── Main function ────────────────────────────────────────────────────────────
@@ -220,27 +231,32 @@ export async function getFullDashboardStats(): Promise<FullDashboardStats> {
   const lastMonthE  = new Date(monthStart.getTime() - 1);
   const sixMonthsAgo = subMonths(now, 5);
 
-  // ── 1. Fetch all orders needed (6 months back is plenty for all stats) ───────
-  const allOrders = await db
-    .select({
-      id:            orders.id,
-      customerId:    orders.customerId,
-      totalPrice:    orders.totalPrice,
-      paymentStatus: orders.paymentStatus,
-      amountPaid:    orders.amountPaid,
-      status:        orders.status,
-      orderNumber:   orders.orderNumber,
-      paidAt:        orders.paidAt,
-      createdAt:     orders.createdAt,
-    })
-    .from(orders)
-    .where(gte(orders.createdAt, sixMonthsAgo))
-    .orderBy(desc(orders.createdAt));
+  // ── 1. Fetch what the stats are built from ──────────────────────────────────
+  // • allOrders  — orders placed in the last 6 months (counts, order value, status)
+  // • events     — every payment received since then, including payments made now
+  //                on older orders (see fetchMoneyIn)
+  const [allOrders, events] = await Promise.all([
+    db
+      .select({
+        id:            orders.id,
+        customerId:    orders.customerId,
+        totalPrice:    orders.totalPrice,
+        paymentStatus: orders.paymentStatus,
+        amountPaid:    orders.amountPaid,
+        status:        orders.status,
+        orderNumber:   orders.orderNumber,
+        paidAt:        orders.paidAt,
+        createdAt:     orders.createdAt,
+      })
+      .from(orders)
+      .where(gte(orders.createdAt, sixMonthsAgo))
+      .orderBy(desc(orders.createdAt)),
+    fetchMoneyIn(sixMonthsAgo),
+  ]);
 
   // ── 2. Derived slices ────────────────────────────────────────────────────────
 
   const inRange    = (d: Date, from: Date, to?: Date) => d >= from && (!to || d <= to);
-  const price      = (o: { totalPrice: string }) => parseFloat(o.totalPrice ?? "0");
   // Outstanding balance still owed — full price when untouched, remainder when a
   // DP (partial payment) has already been applied (shared with the ledgers).
   const outstanding = outstandingAmount;
@@ -251,25 +267,23 @@ export async function getFullDashboardStats(): Promise<FullDashboardStats> {
   // "Unpaid" bucket = anything not fully paid yet — plain unpaid + partial (DP).
   const unpaidOrders = allOrders.filter((o) => o.paymentStatus !== "paid");
 
-  // Revenue: paid orders count in full on their paid date; partial (DP) orders
-  // count the amount received so far (see lib/utils/revenue.ts).
-  const revenueIn = (from: Date, to?: Date) => sumRevenue(allOrders, from, to);
-
-  // Order counts (counted on createdAt)
-  const ordersIn = (from: Date, to?: Date) =>
-    allOrders.filter((o) => inRange(new Date(o.createdAt), from, to)).length;
+  // Both readings of revenue, plus the order count, for any window — one
+  // definition shared with the employee dashboard, cash register, email and
+  // marketing (lib/utils/revenue.ts).
+  const figures = (from: Date, to?: Date) => revenueFigures(events, allOrders, from, to);
+  const moneyIn = (from: Date, to?: Date) => sumMoneyIn(events, from, to);
 
   // ── 3. Status / payment breakdown ───────────────────────────────────────────
 
-  const statusBreakdown = {
-    pending:    0,
-    processing: 0,
-    done:       0,
-    picked_up:  0,
-  };
-  for (const o of allOrders) {
-    if (o.status in statusBreakdown) {
-      (statusBreakdown as Record<string, number>)[o.status]++;
+  // Every order ever placed (the 6-month window above would under-count).
+  const statusBreakdown = { pending: 0, processing: 0, done: 0, picked_up: 0 };
+  const statusRows = await db
+    .select({ status: orders.status, n: sql<number>`count(*)::int` })
+    .from(orders)
+    .groupBy(orders.status);
+  for (const r of statusRows) {
+    if (r.status in statusBreakdown) {
+      (statusBreakdown as Record<string, number>)[r.status] = Number(r.n);
     }
   }
 
@@ -277,12 +291,12 @@ export async function getFullDashboardStats(): Promise<FullDashboardStats> {
     paid:        paidOrders.length,
     unpaid:      unpaidOrders.length,
     partial:     unpaidOrders.filter((o) => o.paymentStatus === "partial").length,
-    paidRevenue: allOrders.reduce((s, o) => s + (revenueEvent(o)?.amount ?? 0), 0),
+    received:    moneyIn(sixMonthsAgo),
     unpaidValue: unpaidOrders.reduce((s, o) => s + outstanding(o), 0),
   };
 
   // Paid orders are bucketed by paid date, unpaid by createdAt (they have no
-  // paidAt yet) — same convention as revenueIn()/ordersIn() above.
+  // paidAt yet); money received is whatever actually came in during the window.
   const paymentBreakdownFor = (from: Date, to?: Date): PaymentBreakdown => {
     const paidIn   = paidOrders.filter((o) => inRange(paidDate(o), from, to));
     const unpaidIn = unpaidOrders.filter((o) => inRange(new Date(o.createdAt), from, to));
@@ -290,7 +304,7 @@ export async function getFullDashboardStats(): Promise<FullDashboardStats> {
       paid:        paidIn.length,
       unpaid:      unpaidIn.length,
       partial:     unpaidIn.filter((o) => o.paymentStatus === "partial").length,
-      paidRevenue: sumRevenue(allOrders, from, to),
+      received:    moneyIn(from, to),
       unpaidValue: unpaidIn.reduce((s, o) => s + outstanding(o), 0),
     };
   };
@@ -301,49 +315,30 @@ export async function getFullDashboardStats(): Promise<FullDashboardStats> {
     monthly: paymentBreakdownFor(monthStart),
   };
 
-  // ── 4. Daily revenue — last 7 days ──────────────────────────────────────────
+  // ── 4. Daily — last 7 days ──────────────────────────────────────────────────
 
   const dailyRevenue: DailyRevenuePoint[] = Array.from({ length: 7 }, (_, i) => {
-    const day    = subDays(todayStart, 6 - i);
-    const dayEnd = endOfDayBiz(day);
-    return {
-      date:    fmt(day),
-      revenue: revenueIn(day, dayEnd),
-      orders:  allOrders.filter((o) =>
-        inRange(new Date(o.createdAt), day, dayEnd),
-      ).length,
-    };
+    const day = subDays(todayStart, 6 - i);
+    return { date: fmt(day), ...figures(day, endOfDayBiz(day)) };
   });
 
-  // ── 4b. Weekly revenue — last 8 weeks ───────────────────────────────────────
+  // ── 4b. Weekly — last 8 weeks ───────────────────────────────────────────────
 
   const weeklyRevenue: WeeklyRevenuePoint[] = Array.from({ length: 8 }, (_, i) => {
     const weeksAgo = 7 - i;
     const wStart = subDays(todayStart, weeksAgo * 7 + 6);
     const wEnd   = endOfDayBiz(subDays(todayStart, weeksAgo * 7));
-    return {
-      week:    fmtWeek(wStart),
-      revenue: revenueIn(wStart, wEnd),
-      orders:  allOrders.filter((o) =>
-        inRange(new Date(o.createdAt), wStart, wEnd),
-      ).length,
-    };
+    return { week: fmtWeek(wStart), ...figures(wStart, wEnd) };
   });
 
-  // ── 5. Monthly revenue — last 6 months ──────────────────────────────────────
+  // ── 5. Monthly — last 6 months ──────────────────────────────────────────────
 
   const monthlyRevenue: MonthlyRevenuePoint[] = Array.from({ length: 6 }, (_, i) => {
     const mStart = subMonths(now, 5 - i);
     const mEnd   = i < 5
       ? new Date(subMonths(now, 5 - i - 1).getTime() - 1)
       : now;
-    return {
-      month:   fmtMonth(mStart),
-      revenue: revenueIn(mStart, mEnd),
-      orders:  allOrders.filter((o) =>
-        inRange(new Date(o.createdAt), mStart, mEnd),
-      ).length,
-    };
+    return { month: fmtMonth(mStart), ...figures(mStart, mEnd) };
   });
 
   // ── 5c. Busy hours — total (and average) orders per hour-of-day, clamped to
@@ -398,13 +393,15 @@ export async function getFullDashboardStats(): Promise<FullDashboardStats> {
     allTime:   busyHoursAllTime,
   };
 
-  // ── 6. Top customers (by paid spend) ─────────────────────────────────────────
+  // ── 6. Top customers (by money received, DPs included) ──────────────────────
 
   const spendByCustomer = new Map<number, { spent: number; orders: number }>();
-  for (const o of paidOrders) {
+  for (const o of allOrders) {
+    const received = collectedAmount(o);
+    if (received <= 0) continue;
     const cur = spendByCustomer.get(o.customerId) ?? { spent: 0, orders: 0 };
     spendByCustomer.set(o.customerId, {
-      spent:  cur.spent + price(o),
+      spent:  cur.spent + received,
       orders: cur.orders + 1,
     });
   }
@@ -494,15 +491,10 @@ export async function getFullDashboardStats(): Promise<FullDashboardStats> {
     .where(gte(customers.createdAt, monthStart));
   const newCustomersThisMonth = newCustRows.length;
 
-  // ── 10. Average order value (paid orders, this month) ─────────────────────────
+  // ── 10. Average order value (everything placed this month) ───────────────────
 
-  const paidThisMonth = paidOrders.filter(
-    (o) => inRange(paidDate(o), monthStart),
-  );
-  const avgOrderValue =
-    paidThisMonth.length > 0
-      ? paidThisMonth.reduce((s, o) => s + price(o), 0) / paidThisMonth.length
-      : 0;
+  const monthFigures  = figures(monthStart);
+  const avgOrderValue = monthFigures.orders > 0 ? monthFigures.orderValue / monthFigures.orders : 0;
 
   // ── 11. Recent orders (last 10, with customer name) ───────────────────────────
 
@@ -532,16 +524,28 @@ export async function getFullDashboardStats(): Promise<FullDashboardStats> {
 
   return {
     revenue: {
-      today:     revenueIn(todayStart),
-      thisWeek:  revenueIn(weekStart),
-      thisMonth: revenueIn(monthStart),
-      lastMonth: revenueIn(lastMonthS, lastMonthE),
+      moneyIn: {
+        today:     moneyIn(todayStart),
+        thisWeek:  moneyIn(weekStart),
+        thisMonth: moneyIn(monthStart),
+        lastMonth: moneyIn(lastMonthS, lastMonthE),
+      },
+      orderValue: {
+        today:     figures(todayStart).orderValue,
+        thisWeek:  figures(weekStart).orderValue,
+        thisMonth: monthFigures.orderValue,
+        lastMonth: figures(lastMonthS, lastMonthE).orderValue,
+      },
+    },
+    moneyInByMethod: {
+      today:     moneyInByMethod(events, todayStart),
+      thisMonth: moneyInByMethod(events, monthStart),
     },
     orderCounts: {
-      today:     ordersIn(todayStart),
-      thisWeek:  ordersIn(weekStart),
-      thisMonth: ordersIn(monthStart),
-      lastMonth: ordersIn(lastMonthS, lastMonthE),
+      today:     figures(todayStart).orders,
+      thisWeek:  figures(weekStart).orders,
+      thisMonth: monthFigures.orders,
+      lastMonth: figures(lastMonthS, lastMonthE).orders,
     },
     statusBreakdown,
     paymentBreakdown,

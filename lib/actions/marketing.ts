@@ -13,8 +13,8 @@ import { and, desc, eq, gte, inArray, lte } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { startOfDayBiz, endOfDayBiz, formatBiz } from "@/lib/utils/business-time";
 import { REFERRAL_SOURCES } from "@/lib/utils/order-form";
-import { outstandingAmount, sumRevenue } from "@/lib/utils/revenue";
-import { fetchRevenueRows } from "@/lib/db/queries/revenue.queries";
+import { outstandingAmount, sumMoneyIn } from "@/lib/utils/revenue";
+import { fetchMoneyIn, fetchRevenueRows } from "@/lib/db/queries/revenue.queries";
 
 const DAY_MS = 86_400_000;
 const parseISO = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
@@ -137,14 +137,15 @@ export async function getPeriodMetrics(fromISO: string, toISO: string): Promise<
   const days = Math.max(1, Math.round((end.getTime() - start.getTime()) / DAY_MS));
 
   // Same rows and same revenue definition as the dashboard (lib/utils/revenue.ts):
-  // money received in the window, DPs included.
-  const orderRows = await fetchRevenueRows(start, end);
+  // money received in the window, DPs included, on the day it arrived.
+  const orderRows   = await fetchRevenueRows(start, end);
+  const moneyEvents = await fetchMoneyIn(start, end, orderRows);
 
   const createdInRange = orderRows.filter((o) => inRange(new Date(o.createdAt)));
   const paidInRange = orderRows.filter(
     (o) => o.paymentStatus === "paid" && inRange(new Date(o.paidAt ?? o.createdAt)),
   );
-  const revenue = sumRevenue(orderRows, start, end);
+  const revenue = sumMoneyIn(moneyEvents, start, end);
   const paidCreated = createdInRange.filter((o) => o.paymentStatus === "paid");
   const unpaidCreated = createdInRange.filter((o) => o.paymentStatus !== "paid");
   // Average ticket of the orders settled in the window (a DP isn't a ticket yet).
@@ -177,7 +178,7 @@ export async function getPeriodMetrics(fromISO: string, toISO: string): Promise<
     const bIn = (d: Date) => d >= bStartD && d <= bEndD;
     timeSeries.push({
       label: formatBiz(bStartD, { month: "short", day: "numeric" }),
-      revenue: sumRevenue(orderRows, bStartD, bEndD),
+      revenue: sumMoneyIn(moneyEvents, bStartD, bEndD),
       orders: createdInRange.filter((o) => bIn(new Date(o.createdAt))).length,
       newCustomers: custRows.filter((c) => bIn(new Date(c.createdAt))).length,
     });
@@ -281,7 +282,8 @@ export async function getCampaignComparison(): Promise<CampaignComparison> {
   const minStart = new Date(Math.min(...spans.map((s) => s.start)));
   const maxEnd   = new Date(Math.max(...spans.map((s) => s.end)));
 
-  const [orderRows, custRows] = await Promise.all([
+  const [moneyEvents, orderRows, custRows] = await Promise.all([
+    fetchMoneyIn(minStart),
     fetchRevenueRows(minStart),
     db
       .select({ createdAt: customers.createdAt })
@@ -293,7 +295,7 @@ export async function getCampaignComparison(): Promise<CampaignComparison> {
     const s = new Date(c.startDate).getTime();
     const e = new Date(c.endDate).getTime();
     const spend = Number(c.spend);
-    const revenue = sumRevenue(orderRows, new Date(s), new Date(e));
+    const revenue = sumMoneyIn(moneyEvents, new Date(s), new Date(e));
     const ordersInWin = orderRows.filter((o) => {
       const t = new Date(o.createdAt).getTime();
       return t >= s && t <= e;

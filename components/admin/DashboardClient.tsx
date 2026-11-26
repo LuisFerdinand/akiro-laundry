@@ -21,6 +21,10 @@ import type {
   TrendSeriesPoint,
 } from "@/lib/actions/dashboard-stats";
 import { getRevenueTrendSeries } from "@/lib/actions/dashboard-stats";
+import {
+  REVENUE_BASIS_OPTIONS,
+  type RevenueBasis, type RevenueFigures, type RevenueMethod,
+} from "@/lib/utils/revenue";
 import { BusyHourChart } from "@/components/admin/BusyHourChart";
 import { SegmentedControl } from "@/components/admin/SegmentedControl";
 import { DateRangePicker } from "@/components/admin/DateRangePicker";
@@ -32,59 +36,27 @@ interface Props {
   social: { tiktokHandle: string; instagramHandle: string; facebookHandle: string };
 }
 
-// ─── Bar Chart ────────────────────────────────────────────────────────────────
+// ─── Bar Charts ───────────────────────────────────────────────────────────────
 
-function DailyBarChart({
-  data, color, height = 110,
+/** Which of a bucket's three figures a chart draws. */
+type ChartKey = keyof RevenueFigures;
+
+const fmtMetric = (key: ChartKey, v: number) => (key === "orders" ? `${v} orders` : formatUSD(v));
+
+const METHOD_LABEL: Record<RevenueMethod, string> = {
+  cash: "Cash", transfer: "Transfer", qris: "QRIS", other: "Other",
+};
+
+function Bars<T extends RevenueFigures>({
+  data, labelOf, valueKey, color, height,
 }: {
-  data:   DailyRevenuePoint[];
-  color:  string;
-  height?: number;
-}) {
-  const values  = data.map((d) => d.revenue);
-  const max     = Math.max(...values, 1);
-  const lastIdx = data.length - 1;
-
-  return (
-    <div style={{ display: "flex", alignItems: "flex-end", gap: "5px", height }}>
-      {data.map((d, i) => {
-        const pct    = (d.revenue / max) * 100;
-        const isLast = i === lastIdx;
-        return (
-          <div key={i} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: "4px", height: "100%" }}>
-            <div style={{ flex: 1, width: "100%", display: "flex", alignItems: "flex-end" }}>
-              <div
-                title={`${d.date}: ${formatUSD(d.revenue)} · ${d.orders} orders`}
-                style={{
-                  width: "100%", minHeight: "3px",
-                  height: `${Math.max(pct, 3)}%`,
-                  borderRadius: "4px 4px 0 0",
-                  background: isLast ? color : `${color}66`,
-                  boxShadow: isLast ? `0 2px 8px ${color}44` : "none",
-                  cursor: "default",
-                }}
-              />
-            </div>
-            <span style={{ fontSize: "9px", fontWeight: 600, color: isLast ? "#475569" : "#94a3b8", whiteSpace: "nowrap" }}>
-              {d.date}
-            </span>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function MonthlyBarChart({
-  data, valueKey, color, height = 110,
-}: {
-  data:     MonthlyRevenuePoint[];
-  valueKey: "revenue" | "orders";
+  data:     T[];
+  labelOf:  (d: T) => string;
+  valueKey: ChartKey;
   color:    string;
-  height?:  number;
+  height:   number;
 }) {
-  const values  = data.map((d) => d[valueKey]);
-  const max     = Math.max(...values, 1);
+  const max     = Math.max(...data.map((d) => d[valueKey]), 1);
   const lastIdx = data.length - 1;
 
   return (
@@ -97,7 +69,7 @@ function MonthlyBarChart({
           <div key={i} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: "4px", height: "100%" }}>
             <div style={{ flex: 1, width: "100%", display: "flex", alignItems: "flex-end" }}>
               <div
-                title={`${d.month}: ${valueKey === "revenue" ? formatUSD(val) : `${val} orders`}`}
+                title={`${labelOf(d)}: ${fmtMetric(valueKey, val)}${valueKey === "orders" ? "" : ` · ${d.orders} orders`}`}
                 style={{
                   width: "100%", minHeight: "3px",
                   height: `${Math.max(pct, 3)}%`,
@@ -109,12 +81,41 @@ function MonthlyBarChart({
               />
             </div>
             <span style={{ fontSize: "9px", fontWeight: 600, color: isLast ? "#475569" : "#94a3b8", whiteSpace: "nowrap" }}>
-              {d.month}
+              {labelOf(d)}
             </span>
           </div>
         );
       })}
     </div>
+  );
+}
+
+function DailyBarChart({
+  data, valueKey, color, height = 110,
+}: { data: DailyRevenuePoint[]; valueKey: ChartKey; color: string; height?: number }) {
+  return <Bars data={data} labelOf={(d) => d.date} valueKey={valueKey} color={color} height={height} />;
+}
+
+function MonthlyBarChart({
+  data, valueKey, color, height = 110,
+}: { data: MonthlyRevenuePoint[]; valueKey: ChartKey; color: string; height?: number }) {
+  return <Bars data={data} labelOf={(d) => d.month} valueKey={valueKey} color={color} height={height} />;
+}
+
+/** "Cash $12.00 · QRIS $4.00" — what a money-in total is made of. */
+function MethodLine({ label, methods }: { label: string; methods: { method: RevenueMethod; amount: number }[] }) {
+  return (
+    <p style={{ marginTop: "10px", fontSize: "10.5px", color: "#94a3b8", lineHeight: 1.5 }}>
+      {label}:{" "}
+      {methods.length === 0
+        ? "nothing received yet"
+        : methods.map((m, i) => (
+            <span key={m.method}>
+              {i > 0 && " · "}{METHOD_LABEL[m.method]}{" "}
+              <b style={{ color: "#475569" }}>{formatUSD(m.amount)}</b>
+            </span>
+          ))}
+    </p>
   );
 }
 
@@ -130,7 +131,9 @@ function niceTrendMax(n: number): number {
   return nice * mag;
 }
 
-function TrendChart({ data, metric, color }: { data: TrendPoint[]; metric: "revenue" | "orders"; color: string }) {
+function TrendChart({
+  data, metric, color, revenueLabel,
+}: { data: TrendPoint[]; metric: "revenue" | "orders"; color: string; revenueLabel: string }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [wrapRef, W] = useMeasuredWidth(720);
 
@@ -294,7 +297,7 @@ function TrendChart({ data, metric, color }: { data: TrendPoint[]; metric: "reve
           }}
         >
           <div style={{ fontWeight: 800, marginBottom: "3px" }}>{hovered.label}</div>
-          <div style={{ color: "#cbd5e1" }}>Revenue <span style={{ color: "white", fontWeight: 700 }}>{formatUSD(hovered.revenue)}</span></div>
+          <div style={{ color: "#cbd5e1" }}>{revenueLabel} <span style={{ color: "white", fontWeight: 700 }}>{formatUSD(hovered.revenue)}</span></div>
           <div style={{ color: "#cbd5e1" }}>Orders <span style={{ color: "white", fontWeight: 700 }}>{hovered.orders}</span></div>
         </div>
       )}
@@ -511,12 +514,15 @@ const STATUS_CONFIG: Record<string, { color: string; bg: string; border: string;
 
 export function DashboardClient({ stats, social }: Props) {
   const {
-    revenue, orderCounts, dailyRevenue, weeklyRevenue, monthlyRevenue, busyHoursByPeriod,
+    revenue, moneyInByMethod, orderCounts, dailyRevenue, weeklyRevenue, monthlyRevenue, busyHoursByPeriod,
     statusBreakdown, paymentBreakdown, paymentBreakdownByPeriod,
     topCustomers, topServices,
     cashBalance, newCustomersThisMonth, avgOrderValue, recentOrders,
   } = stats;
 
+  // Every revenue figure on this page is read one of two ways (see RevenueBasis):
+  // money in = payments on the day received, order value = orders on the day placed.
+  const [basis, setBasis] = useState<RevenueBasis>("money_in");
   const [trendMetric, setTrendMetric] = useState<"revenue" | "orders">("revenue");
   const [trendPeriod, setTrendPeriod] = useState<TrendGranularity>("daily");
   const [paymentPeriod, setPaymentPeriod] = useState<"daily" | "weekly" | "monthly" | "all">("all");
@@ -560,13 +566,18 @@ export function DashboardClient({ stats, social }: Props) {
 
   const isCustomTrend = !!(trendRange?.from && trendRange?.to);
 
+  const basisKey     = basis === "money_in" ? "moneyIn" : "orderValue";
+  const basisOption  = REVENUE_BASIS_OPTIONS.find((o) => o.value === basis)!;
+  const totals       = revenue[basisKey];
+  const pick         = (d: RevenueFigures) => d[basisKey];
+
   const trendData: TrendPoint[] = customTrend
-    ? customTrend.map((d) => ({ label: d.label, revenue: d.revenue, orders: d.orders }))
+    ? customTrend.map((d) => ({ label: d.label, revenue: pick(d), orders: d.orders }))
     : trendPeriod === "daily"
-      ? dailyRevenue.map((d) => ({ label: d.date, revenue: d.revenue, orders: d.orders }))
+      ? dailyRevenue.map((d) => ({ label: d.date, revenue: pick(d), orders: d.orders }))
       : trendPeriod === "weekly"
-        ? weeklyRevenue.map((d) => ({ label: d.week, revenue: d.revenue, orders: d.orders }))
-        : monthlyRevenue.map((d) => ({ label: d.month, revenue: d.revenue, orders: d.orders }));
+        ? weeklyRevenue.map((d) => ({ label: d.week, revenue: pick(d), orders: d.orders }))
+        : monthlyRevenue.map((d) => ({ label: d.month, revenue: pick(d), orders: d.orders }));
 
   const trendValues  = trendData.map((d) => d[trendMetric]);
   const trendAvg     = trendValues.reduce((s, v) => s + v, 0) / (trendValues.length || 1);
@@ -575,14 +586,14 @@ export function DashboardClient({ stats, social }: Props) {
   const trendColor   = trendMetric === "revenue" ? "#16a34a" : "#1a7fba";
   const periodLabel  = trendPeriod === "daily" ? "day" : trendPeriod === "weekly" ? "week" : "month";
 
-  const revenueTrend = revenue.lastMonth > 0
-    ? ((revenue.thisMonth - revenue.lastMonth) / revenue.lastMonth) * 100
+  const revenueTrend = totals.lastMonth > 0
+    ? ((totals.thisMonth - totals.lastMonth) / totals.lastMonth) * 100
     : 0;
   const orderTrend = orderCounts.lastMonth > 0
     ? ((orderCounts.thisMonth - orderCounts.lastMonth) / orderCounts.lastMonth) * 100
     : 0;
 
-  const sparkRevenue = dailyRevenue.map((d) => d.revenue);
+  const sparkRevenue = dailyRevenue.map(pick);
   const sparkOrders  = dailyRevenue.map((d) => d.orders);
 
   const donutSegments = [
@@ -618,12 +629,19 @@ export function DashboardClient({ stats, social }: Props) {
         </div>
       </div>
 
+      {/* ── Revenue basis ── */}
+      <div style={{ display: "flex", alignItems: "center", gap: "10px 14px", flexWrap: "wrap" }}>
+        <span style={{ fontSize: "11px", fontWeight: 800, color: "#64748b", textTransform: "uppercase", letterSpacing: "0.08em" }}>Revenue by</span>
+        <SegmentedControl options={REVENUE_BASIS_OPTIONS} value={basis} onChange={setBasis} />
+        <span style={{ fontSize: "11.5px", color: "#94a3b8", flex: "1 1 260px" }}>{basisOption.hint}</span>
+      </div>
+
       {/* ── Stat cards ── */}
       <div className="ad-cols-4" style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "14px" }}>
-        <StatCard label="This Month Revenue" value={formatUSD(revenue.thisMonth)} sub={`${formatUSD(revenue.today)} today`} icon={TrendingUp} color="#16a34a" bg="linear-gradient(135deg,#f0fdf4,#dcfce7)" border="#86efac" sparkValues={sparkRevenue} trend={revenueTrend} />
+        <StatCard label={`This Month · ${basisOption.label}`} value={formatUSD(totals.thisMonth)} sub={`${formatUSD(totals.today)} today`} icon={TrendingUp} color="#16a34a" bg="linear-gradient(135deg,#f0fdf4,#dcfce7)" border="#86efac" sparkValues={sparkRevenue} trend={revenueTrend} />
         <StatCard label="Orders This Month"  value={orderCounts.thisMonth.toString()} sub={`${orderCounts.today} today · ${orderCounts.thisWeek} this week`} icon={ShoppingBag} color="#1a7fba" bg="linear-gradient(135deg,#edf7fd,#c8e9f8)" border="#b6def5" sparkValues={sparkOrders} trend={orderTrend} />
         <StatCard label="New Customers"      value={newCustomersThisMonth.toString()} sub="joined this month" icon={UserPlus} color="#7c3aed" bg="linear-gradient(135deg,#f5f3ff,#ede9fe)" border="#c4b5fd" />
-        <StatCard label="Avg Order Value"    value={formatUSD(avgOrderValue)} sub={`from ${paymentBreakdown.paid} paid orders`} icon={Activity} color="#d97706" bg="linear-gradient(135deg,#fffbeb,#fef3c7)" border="#fcd34d" />
+        <StatCard label="Avg Order Value"    value={formatUSD(avgOrderValue)} sub={`across ${orderCounts.thisMonth} orders this month`} icon={Activity} color="#d97706" bg="linear-gradient(135deg,#fffbeb,#fef3c7)" border="#fcd34d" />
       </div>
 
       {/* ── Performance trend ── */}
@@ -635,7 +653,7 @@ export function DashboardClient({ stats, social }: Props) {
             </div>
             <div>
               <p style={{ fontFamily: "Sora, sans-serif", fontWeight: 800, fontSize: "15px", color: "#0f172a" }}>
-                {trendMetric === "revenue" ? "Revenue" : "Orders"} Trend
+                {trendMetric === "revenue" ? basisOption.label : "Orders"} Trend
               </p>
               <p style={{ fontSize: "11px", color: "#94a3b8", marginTop: "1px" }}>
                 {isCustomTrend
@@ -646,7 +664,7 @@ export function DashboardClient({ stats, social }: Props) {
           </div>
           <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
             <SegmentedControl
-              options={[{ value: "revenue" as const, label: "Revenue" }, { value: "orders" as const, label: "Orders" }]}
+              options={[{ value: "revenue" as const, label: basisOption.label }, { value: "orders" as const, label: "Orders" }]}
               value={trendMetric}
               onChange={setTrendMetric}
             />
@@ -681,7 +699,7 @@ export function DashboardClient({ stats, social }: Props) {
             {trendLoading ? "Loading…" : "No data in this range"}
           </div>
         ) : (
-          <TrendChart data={trendData} metric={trendMetric} color={trendColor} />
+          <TrendChart data={trendData} metric={trendMetric} color={trendColor} revenueLabel={basisOption.label} />
         )}
 
         <div style={{ display: "flex", justifyContent: "space-between", marginTop: "14px", paddingTop: "14px", borderTop: "1px solid #f1f5f9" }}>
@@ -709,33 +727,35 @@ export function DashboardClient({ stats, social }: Props) {
       {/* ── Revenue charts ── */}
       <div className="ad-cols-2" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px" }}>
         <Card>
-          <SectionHeader title="Revenue — Last 7 Days" sub="Money received" />
-          <DailyBarChart data={dailyRevenue} color="#1a7fba" height={110} />
+          <SectionHeader title={`${basisOption.label} — Last 7 Days`} sub={basis === "money_in" ? "Money received" : "Orders placed, at full price"} />
+          <DailyBarChart data={dailyRevenue} valueKey={basisKey} color="#1a7fba" height={110} />
           <div style={{ display: "flex", justifyContent: "space-between", marginTop: "12px", paddingTop: "12px", borderTop: "1px solid #f1f5f9" }}>
             <div>
-              <p style={{ fontSize: "10px", color: "#94a3b8" }}>This week</p>
-              <p style={{ fontSize: "16px", fontWeight: 800, color: "#0f172a", fontFamily: "Sora, sans-serif" }}>{formatUSD(revenue.thisWeek)}</p>
+              <p style={{ fontSize: "10px", color: "#94a3b8" }}>Last 7 days</p>
+              <p style={{ fontSize: "16px", fontWeight: 800, color: "#0f172a", fontFamily: "Sora, sans-serif" }}>{formatUSD(totals.thisWeek)}</p>
             </div>
             <div style={{ textAlign: "right" }}>
               <p style={{ fontSize: "10px", color: "#94a3b8" }}>Today</p>
-              <p style={{ fontSize: "16px", fontWeight: 800, color: "#1a7fba", fontFamily: "Sora, sans-serif" }}>{formatUSD(revenue.today)}</p>
+              <p style={{ fontSize: "16px", fontWeight: 800, color: "#1a7fba", fontFamily: "Sora, sans-serif" }}>{formatUSD(totals.today)}</p>
             </div>
           </div>
+          {basis === "money_in" && <MethodLine label="Today by method" methods={moneyInByMethod.today} />}
         </Card>
 
         <Card>
-          <SectionHeader title="Revenue — Last 6 Months" sub="Monthly breakdown" />
-          <MonthlyBarChart data={monthlyRevenue} valueKey="revenue" color="#16a34a" height={110} />
+          <SectionHeader title={`${basisOption.label} — Last 6 Months`} sub="Monthly breakdown" />
+          <MonthlyBarChart data={monthlyRevenue} valueKey={basisKey} color="#16a34a" height={110} />
           <div style={{ display: "flex", justifyContent: "space-between", marginTop: "12px", paddingTop: "12px", borderTop: "1px solid #f1f5f9" }}>
             <div>
               <p style={{ fontSize: "10px", color: "#94a3b8" }}>This month</p>
-              <p style={{ fontSize: "16px", fontWeight: 800, color: "#0f172a", fontFamily: "Sora, sans-serif" }}>{formatUSD(revenue.thisMonth)}</p>
+              <p style={{ fontSize: "16px", fontWeight: 800, color: "#0f172a", fontFamily: "Sora, sans-serif" }}>{formatUSD(totals.thisMonth)}</p>
             </div>
             <div style={{ textAlign: "right" }}>
               <p style={{ fontSize: "10px", color: "#94a3b8" }}>Last month</p>
-              <p style={{ fontSize: "16px", fontWeight: 800, color: "#64748b", fontFamily: "Sora, sans-serif" }}>{formatUSD(revenue.lastMonth)}</p>
+              <p style={{ fontSize: "16px", fontWeight: 800, color: "#64748b", fontFamily: "Sora, sans-serif" }}>{formatUSD(totals.lastMonth)}</p>
             </div>
           </div>
+          {basis === "money_in" && <MethodLine label="This month by method" methods={moneyInByMethod.thisMonth} />}
         </Card>
       </div>
 
@@ -789,7 +809,8 @@ export function DashboardClient({ stats, social }: Props) {
                 </div>
                 <span style={{ fontSize: "11px", fontWeight: 800, color: "#16a34a" }}>{activePaymentBreakdown.paid} orders</span>
               </div>
-              <p style={{ fontFamily: "Sora, sans-serif", fontWeight: 800, fontSize: "18px", color: "#14532d" }}>{formatUSD(activePaymentBreakdown.paidRevenue)}</p>
+              <p style={{ fontFamily: "Sora, sans-serif", fontWeight: 800, fontSize: "18px", color: "#14532d" }}>{formatUSD(activePaymentBreakdown.received)}</p>
+              <p style={{ fontSize: "9.5px", color: "#16a34a", opacity: 0.75, marginTop: "2px" }}>money received, DPs included</p>
             </div>
             <div style={{ padding: "12px 14px", background: "#fffbeb", borderRadius: "10px", border: "1.5px solid #fcd34d" }}>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "6px" }}>
@@ -800,6 +821,7 @@ export function DashboardClient({ stats, social }: Props) {
                 <span style={{ fontSize: "11px", fontWeight: 800, color: "#d97706" }}>{activePaymentBreakdown.unpaid} orders</span>
               </div>
               <p style={{ fontFamily: "Sora, sans-serif", fontWeight: 800, fontSize: "18px", color: "#92400e" }}>{formatUSD(activePaymentBreakdown.unpaidValue)}</p>
+              <p style={{ fontSize: "9.5px", color: "#d97706", opacity: 0.8, marginTop: "2px" }}>still owed on these orders</p>
             </div>
           </div>
         </Card>
@@ -823,7 +845,7 @@ export function DashboardClient({ stats, social }: Props) {
       {/* ── Top customers + services ── */}
       <div className="ad-cols-2" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px" }}>
         <Card>
-          <SectionHeader title="Top Customers" sub="By total spend" href="/admin/customers?sort=top_spender" />
+          <SectionHeader title="Top Customers" sub="By money received · last 6 months" href="/admin/customers?sort=top_spender" />
           {topCustomers.length === 0 ? (
             <p style={{ fontSize: "12px", color: "#94a3b8", textAlign: "center", padding: "20px 0" }}>No paid orders yet</p>
           ) : (
@@ -883,7 +905,7 @@ export function DashboardClient({ stats, social }: Props) {
                       <div style={{ height: 3, background: "#f1f5f9", borderRadius: "999px", overflow: "hidden" }}>
                         <div style={{ height: "100%", width: `${pct}%`, borderRadius: "999px", background: bars[i] }} />
                       </div>
-                      <p style={{ fontSize: "9px", color: "#94a3b8", marginTop: "2px" }}>{formatUSD(s.totalRevenue)} earned · {s.category}</p>
+                      <p style={{ fontSize: "9px", color: "#94a3b8", marginTop: "2px" }}>{formatUSD(s.totalRevenue)} ordered · {s.category}</p>
                     </div>
                   </div>
                 );

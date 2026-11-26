@@ -33,7 +33,8 @@ import {
   hourBiz,
   isoDayBiz,
 } from "@/lib/utils/business-time";
-import { sumRevenue } from "@/lib/utils/revenue";
+import { sumMoneyIn } from "@/lib/utils/revenue";
+import { fetchMoneyIn } from "@/lib/db/queries/revenue.queries";
 import { paymentAfterTotalChange, paymentBalance } from "@/lib/utils/order-payment";
 import {
   ACTIVE_ORDER_STATUSES,
@@ -816,7 +817,7 @@ export interface EmployeeDashboardData {
     orders:              number;
     /** Orders created yesterday up to this same time of day — for a fair "vs yesterday". */
     ordersYesterdaySoFar: number;
-    /** Money in today — includes DP payments (see lib/utils/revenue.ts). */
+    /** Money in today — every payment received, DPs included (same figure as the admin dashboard; see lib/utils/revenue.ts). */
     collected:              number;
     collectedYesterdaySoFar: number;
     /** Orders created today per business-local hour (24 slots). */
@@ -843,7 +844,7 @@ export async function getEmployeeDashboard(): Promise<EmployeeDashboardData> {
   const yesterday    = subDaysBiz(todayStart, 1);
   const sameTimeYday = subDaysBiz(now, 1);
 
-  const [all, readyForPickup, latest] = await Promise.all([
+  const [all, moneyEvents, readyForPickup, latest] = await Promise.all([
     db
       .select({
         status:               orders.status,
@@ -857,6 +858,8 @@ export async function getEmployeeDashboard(): Promise<EmployeeDashboardData> {
         createdByName:        orders.createdByName,
       })
       .from(orders),
+    // Payments received since yesterday morning — includes payments made today on older orders.
+    fetchMoneyIn(yesterday),
     loadOrderListRows(eq(orders.status, "done"), [asc(orders.createdAt)], 6),
     loadOrderListRows(undefined, [desc(orders.createdAt)], 6),
   ]);
@@ -906,8 +909,8 @@ export async function getEmployeeDashboard(): Promise<EmployeeDashboardData> {
     today: {
       orders:                  ordersToday,
       ordersYesterdaySoFar,
-      collected:               sumRevenue(all, todayStart),
-      collectedYesterdaySoFar: sumRevenue(all, yesterday, sameTimeYday),
+      collected:               sumMoneyIn(moneyEvents, todayStart),
+      collectedYesterdaySoFar: sumMoneyIn(moneyEvents, yesterday, sameTimeYday),
       hourly,
     },
     toCollect: { amount: Math.round(toCollect.amount * 100) / 100, orders: toCollect.orders },

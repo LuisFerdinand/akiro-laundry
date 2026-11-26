@@ -18,7 +18,8 @@ import type { Order, OrderItem, OrderSpecialRequest, OrderClothingCount } from "
 import { eq, ilike, and, asc, desc, or, count, gt, gte, lte, inArray } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { startOfDayBiz, subDaysBiz, startOfMonthBiz } from "@/lib/utils/business-time";
-import { sumRevenue } from "@/lib/utils/revenue";
+import { sumMoneyIn } from "@/lib/utils/revenue";
+import { fetchMoneyIn } from "@/lib/db/queries/revenue.queries";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -249,30 +250,24 @@ export interface RevenueStats {
 export async function getRevenueStats(): Promise<RevenueStats> {
   const now   = new Date();
   const today = startOfDayBiz(now);
-  const week  = subDaysBiz(today, 7);
+  const week  = subDaysBiz(today, 6);   // last 7 days incl. today — same as the dashboard
   const month = startOfMonthBiz(today);
 
-  // Only pull the columns we need — no join required
-  const all = await db
-    .select({
-      totalPrice:    orders.totalPrice,
-      paymentStatus: orders.paymentStatus,
-      amountPaid:    orders.amountPaid,
-      paidAt:        orders.paidAt,
-      createdAt:     orders.createdAt,
-    })
-    .from(orders);
+  const [moneyEvents, all] = await Promise.all([
+    fetchMoneyIn(week < month ? week : month),
+    db.select({ paymentStatus: orders.paymentStatus }).from(orders),
+  ]);
 
   const paid   = all.filter((o) => o.paymentStatus === "paid");
   // Includes "partial" (DP) orders — they still have an outstanding balance.
   const unpaid = all.filter((o) => o.paymentStatus !== "paid");
 
-  // Paid orders: full price on paidAt (createdAt for legacy rows). Partial (DP)
-  // orders: the amount received so far — that cash is already in the drawer.
+  // Money in: every payment received in the window, DPs included, dated the day
+  // it arrived — the same figure as the dashboards (lib/utils/revenue.ts).
   return {
-    todayRevenue:    sumRevenue(all, today),
-    weekRevenue:     sumRevenue(all, week),
-    monthRevenue:    sumRevenue(all, month),
+    todayRevenue:    sumMoneyIn(moneyEvents, today),
+    weekRevenue:     sumMoneyIn(moneyEvents, week),
+    monthRevenue:    sumMoneyIn(moneyEvents, month),
     totalPaidOrders: paid.length,
     totalUnpaid:     unpaid.length,
   };
